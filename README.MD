@@ -22,16 +22,23 @@ This package extends the base `salesrender/plugin-core` by:
 ## Installation
 
 ```bash
-composer require salesrender/plugin-core-macros
+composer require "salesrender/plugin-core-macros:^1.0"
 ```
 
 **Requirements:**
-- PHP >= 7.4
-- Extensions: `ext-json`
+- PHP >= 8.4
+- `ext-json`, `ext-sqlite3`
+- `ext-pdo_sqlite` for the SQLite example
 
 **Dependencies:**
-- `salesrender/plugin-core` ^0.4.1
-- `salesrender/plugin-component-purpose` ^2.0
+- `salesrender/plugin-core` ^1.0
+- `salesrender/plugin-component-purpose` ^3.0
+
+### Upgrading from 0.19.x to 1.0
+
+Use PHP 8.4 or later and require `salesrender/plugin-core-macros:^1.0`. If the project directly requires
+`plugin-core` or `plugin-component-purpose`, update their constraints to `^1.0` and `^3.0` respectively.
+For SQLite, pass a string path in the Medoo 2 `database` option when replacing `database_file`.
 
 ## Architecture
 
@@ -43,6 +50,8 @@ composer require salesrender/plugin-core-macros
 
 ```php
 namespace SalesRender\Plugin\Core\Macros\Factories;
+
+use Slim\App;
 
 class WebAppFactory extends \SalesRender\Plugin\Core\Factories\WebAppFactory
 {
@@ -80,6 +89,8 @@ The `addBatchActions()` method (defined in the parent `WebAppFactory`) registers
 ```php
 namespace SalesRender\Plugin\Core\Macros\Factories;
 
+use Symfony\Component\Console\Application;
+
 class ConsoleAppFactory extends \SalesRender\Plugin\Core\Factories\ConsoleAppFactory
 {
     public function build(): Application
@@ -97,8 +108,7 @@ The macros `ConsoleAppFactory` adds **batch processing commands** via `addBatchC
 | `batch:queue` | `BatchQueueCommand` | Picks up queued batches and spawns handler processes |
 | `batch:handle` | `BatchHandleCommand` | Executes the batch handler for a specific batch |
 
-These commands are also automatically registered as cron tasks (every minute) by the base `ConsoleAppFactory` when
-a `BatchContainer` handler is configured.
+When a handler is configured, `cron:run` schedules `batch:queue` every minute. The queue starts `batch:handle` for each scheduled process.
 
 ### Batch Processing Flow
 
@@ -128,8 +138,8 @@ The batch processing lifecycle in a macros plugin follows these steps:
 ```bash
 mkdir my-macros-plugin && cd my-macros-plugin
 composer init --name="myvendor/my-macros-plugin" --type="project"
-composer require salesrender/plugin-core-macros
-composer require salesrender/plugin-component-purpose
+composer require "salesrender/plugin-core-macros:^1.0"
+composer require "salesrender/plugin-component-purpose:^3.0"
 ```
 
 Set up PSR-4 autoloading in `composer.json`:
@@ -148,6 +158,7 @@ Create the project directory structure:
 
 ```bash
 mkdir -p src/Components src/Forms db public runtime
+composer dump-autoload
 ```
 
 ### Step 2: Bootstrap Configuration
@@ -173,14 +184,11 @@ use Medoo\Medoo;
 use MyVendor\Plugin\Instance\Macros\Components\MyHandler;
 use MyVendor\Plugin\Instance\Macros\Forms\BatchOptionsForm;
 use MyVendor\Plugin\Instance\Macros\Forms\SettingsForm;
-use XAKEPEHOK\Path\Path;
-
-require_once __DIR__ . '/vendor/autoload.php';
 
 # 1. Configure DB
 Connector::config(new Medoo([
-    'database_type' => 'sqlite',
-    'database_file' => Path::root()->down('db/database.db')
+    'type' => 'sqlite',
+    'database' => __DIR__ . '/db/database.db',
 ]));
 
 # 2. Set plugin default language
@@ -209,16 +217,11 @@ Info::config(
 );
 
 # 5. Configure settings form
-Settings::setForm(fn($context) => new SettingsForm($context));
+Settings::setForm(fn(array $context) => new SettingsForm($context));
 
 # 6. Configure batch forms and handler
 BatchContainer::config(
-    function (int $number) {
-        switch ($number) {
-            case 1: return new BatchOptionsForm();
-            default: return null;
-        }
-    },
+    static fn(int $number) => $number === 1 ? new BatchOptionsForm() : null,
     new MyHandler()
 );
 ```
@@ -231,6 +234,40 @@ Key points:
 - Available `PluginEntity` values: `ENTITY_ORDER`, `ENTITY_UNSPECIFIED`
 
 ### Step 3: Implement BatchHandlerInterface
+
+Create `src/Components/OrdersFetcherIterator.php`. The API client handles pagination. This class defines the GraphQL query and identifies orders by ID.
+
+```php
+<?php
+
+namespace MyVendor\Plugin\Instance\Macros\Components;
+
+use SalesRender\Plugin\Components\ApiClient\ApiFetcherIterator;
+use XAKEPEHOK\ArrayGraphQL\ArrayGraphQL;
+
+final class OrdersFetcherIterator extends ApiFetcherIterator
+{
+    protected function getQuery(array $fields): string
+    {
+        return 'query($pagination: Pagination!, $filters: OrderSearchFilter, $sort: OrderSort) {
+            ordersFetcher(pagination: $pagination, filters: $filters, sort: $sort) '
+            . ArrayGraphQL::convert($fields) . '
+        }';
+    }
+
+    protected function getQueryPath(): string
+    {
+        return 'ordersFetcher';
+    }
+
+    protected function getIdentity(array $array): string
+    {
+        return (string) $array['id'];
+    }
+}
+```
+
+The example checks the selected fields without changing orders. The iterator always requests `id` to identify each order.
 
 Create `src/Components/MyHandler.php`:
 
@@ -247,67 +284,41 @@ use SalesRender\Plugin\Components\Settings\Settings;
 
 class MyHandler implements BatchHandlerInterface
 {
-    public function __invoke(Process $process, Batch $batch)
+    public function __invoke(Process $process, Batch $batch): void
     {
-        // Guard: ensure settings are valid
         Settings::guardIntegrity();
-
-        // Read settings
-        $settings = Settings::find()->getData();
-
-        // Read batch options from step 1
-        $options = $batch->getOptions(1);
-
-        // Get API client and FSP (Filters, Sort, Pagination) from the batch
-        $apiClient = $batch->getApiClient();
-        $fsp = $batch->getFsp();
-
-        // Create an iterator to fetch orders from the API
+        $fields = Settings::find()->getData()->get('group_1.fields');
+        $skipErrors = $batch->getOptions(1)?->get('options.skipErrors', false);
         $iterator = new OrdersFetcherIterator(
-            ['id', 'createdAt', 'status.id'],
-            $apiClient,
-            $fsp
+            ['orders' => array_values(array_unique(['id', ...$fields]))],
+            $batch->getApiClient(),
+            $batch->getFsp()
         );
 
-        // Initialize the process with the total count
         $process->initialize(count($iterator));
-
-        // Process each order
+        $process->save();
         foreach ($iterator as $order) {
-            try {
-                // Your processing logic here
-                $this->processOrder($order, $settings, $options);
+            if (array_all($fields, static fn($field) => isset($order[$field]))) {
                 $process->handle();
-            } catch (\Throwable $e) {
-                $process->addError(new Error($e->getMessage(), $order['id']));
+            } else {
+                $error = new Error('Missing order field', $order['id']);
+                if (!$skipErrors) {
+                    $process->terminate($error);
+                    $process->save();
+                    return;
+                }
+                $process->addError($error);
             }
             $process->save();
         }
 
-        // Optional: post-processing phase
-        $process->setState(Process::STATE_POST_PROCESSING);
+        $process->finish($process->getFailedCount() === 0);
         $process->save();
-
-        // Finish with result (true = success, false = error, string = download URL)
-        $process->finish(true);
-        $process->save();
-    }
-
-    private function processOrder(array $order, $settings, $options): void
-    {
-        // Implement your order processing logic
     }
 }
 ```
 
-The `BatchHandlerInterface` has a single method:
-
-```php
-interface BatchHandlerInterface
-{
-    public function __invoke(Process $process, Batch $batch);
-}
-```
+With `skipErrors` enabled, the example records one error per incomplete order and continues. Otherwise it stops at the first error.
 
 **Process** lifecycle methods:
 
@@ -377,11 +388,9 @@ Create `src/Forms/SettingsForm.php`:
 
 namespace MyVendor\Plugin\Instance\Macros\Forms;
 
-use SalesRender\Plugin\Components\Form\FieldDefinitions\BooleanDefinition;
 use SalesRender\Plugin\Components\Form\FieldDefinitions\ListOfEnum\Limit;
 use SalesRender\Plugin\Components\Form\FieldDefinitions\ListOfEnum\Values\StaticValues;
 use SalesRender\Plugin\Components\Form\FieldDefinitions\ListOfEnumDefinition;
-use SalesRender\Plugin\Components\Form\FieldDefinitions\StringDefinition;
 use SalesRender\Plugin\Components\Form\FieldGroup;
 use SalesRender\Plugin\Components\Form\Form;
 use SalesRender\Plugin\Components\Translations\Translator;
@@ -390,7 +399,10 @@ class SettingsForm extends Form
 {
     public function __construct(array $context)
     {
-        $this->setContext($context);
+        $columns = [
+            'id' => ['title' => 'ID', 'group' => 'Order'],
+            'createdAt' => ['title' => 'Created At', 'group' => 'Order'],
+        ];
         parent::__construct(
             Translator::get('settings', 'Settings'),
             Translator::get('settings', 'Configure your macros plugin'),
@@ -402,24 +414,22 @@ class SettingsForm extends Form
                         'fields' => new ListOfEnumDefinition(
                             Translator::get('settings', 'Columns'),
                             Translator::get('settings', 'Select data columns'),
-                            function ($values) {
-                                $errors = [];
-                                if (!is_array($values) || count($values) < 1) {
-                                    $errors[] = Translator::get('errors', 'Select at least one field');
+                            static function ($values) use ($columns) {
+                                if (!is_array($values) || !array_is_list($values) || !$values
+                                    || !array_all($values, static fn($key) => is_string($key) && isset($columns[$key]))) {
+                                    return [Translator::get('errors', 'Select at least one valid field')];
                                 }
-                                return $errors;
+                                return [];
                             },
-                            new StaticValues([
-                                'id' => ['title' => 'ID', 'group' => 'Order'],
-                                'createdAt' => ['title' => 'Created At', 'group' => 'Order'],
-                            ]),
+                            new StaticValues($columns),
                             new Limit(1, null),
                             ['id', 'createdAt']
                         ),
                     ]
                 ),
             ],
-            Translator::get('settings', 'Save')
+            Translator::get('settings', 'Save'),
+            $context
         );
     }
 }
@@ -434,7 +444,6 @@ Create `src/Forms/BatchOptionsForm.php`:
 
 namespace MyVendor\Plugin\Instance\Macros\Forms;
 
-use SalesRender\Plugin\Components\Form\FieldDefinitions\IntegerDefinition;
 use SalesRender\Plugin\Components\Form\FieldDefinitions\BooleanDefinition;
 use SalesRender\Plugin\Components\Form\FieldGroup;
 use SalesRender\Plugin\Components\Form\Form;
@@ -478,28 +487,31 @@ callable for steps that do not require configuration.
 
 ### Step 8: Create the .env File
 
-Create `.env`:
+In `.env`, set `LV_PLUGIN_SELF_URI` to the public plugin URL and `LV_PLUGIN_COMPONENT_REGISTRATION_HOSTNAME` to the trusted host that issues registration tokens.
 
 ```env
 LV_PLUGIN_DEBUG=1
-LV_PLUGIN_PHP_BINARY=/usr/bin/php
+LV_PLUGIN_PHP_BINARY=php
 LV_PLUGIN_QUEUE_LIMIT=1
 LV_PLUGIN_SELF_URI=https://my-plugin.example.com/
+LV_PLUGIN_COMPONENT_REGISTRATION_SCHEME=https
+LV_PLUGIN_COMPONENT_REGISTRATION_HOSTNAME=backend.salesrender.com
 ```
 
 ### Step 9: Initialize and Deploy
+
+Place a transparent 128×128 PNG icon in `public/icon.png`. The `/info` endpoint checks that this file exists.
 
 ```bash
 # Create the database
 php console.php db:create-tables
 
-# Set up cron (required for batch processing)
+# Set up cron for asynchronous processing
 # Add to crontab:
 # * * * * * /usr/bin/php /path/to/my-plugin/console.php cron:run
 ```
 
-The cron system is essential for macros plugins because batch processing runs asynchronously via the
-`batch:queue` and `batch:handle` commands, which are automatically scheduled every minute.
+With `LV_PLUGIN_DEBUG=1`, `/protected/batch/run` runs the handler in the HTTP request. In production, set `LV_PLUGIN_DEBUG=0` and run `cron:run` every minute. Use the same JWT for all steps. The `jti` claim is the process ID for `GET /process?id={id}`.
 
 ## HTTP Routes
 
@@ -520,7 +532,7 @@ These routes are added by the macros `WebAppFactory` in addition to the base `pl
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/info` | No | Plugin metadata |
-| `PUT` | `/registration` | No | Plugin registration |
+| `PUT` | `/registration` | JWT | Plugin registration |
 | `GET` | `/robots.txt` | No | Robots exclusion |
 | `GET` | `/protected/forms/settings` | JWT | Settings form definition |
 | `GET` | `/protected/data/settings` | JWT | Current settings data |
@@ -528,7 +540,7 @@ These routes are added by the macros `WebAppFactory` in addition to the base `pl
 | `GET` | `/protected/autocomplete/{name}` | JWT | Autocomplete handler |
 | `GET` | `/protected/preview/table/{name}` | JWT | Table preview |
 | `GET` | `/protected/preview/markdown/{name}` | JWT | Markdown preview |
-| `POST` | `/protected/upload` | JWT | File upload |
+| `POST` | `/protected/upload` | JWT | File upload when a default uploader is configured |
 
 CORS headers are enabled on all routes by default.
 
@@ -546,9 +558,9 @@ CORS headers are enabled on all routes by default.
 | Command | Description |
 |---|---|
 | `cron:run` | Runs all scheduled cron tasks |
-| `directory:clean` | Cleans temporary directories |
+| `cleaner:run` | Cleans temporary directories |
 | `db:create-tables` | Creates database tables |
-| `db:clean-tables` | Cleans old database records |
+| `db:cleaner` | Cleans old database records |
 | `lang:add` | Adds a new language |
 | `lang:update` | Updates translations |
 | `specialRequest:queue` | Processes special request queue |
@@ -568,6 +580,8 @@ The macros `ConsoleAppFactory` automatically registers these cron tasks (every m
 ```php
 namespace SalesRender\Plugin\Components\Batch;
 
+use SalesRender\Plugin\Components\Batch\Process\Process;
+
 interface BatchHandlerInterface
 {
     public function __invoke(Process $process, Batch $batch);
@@ -583,73 +597,33 @@ The handler must:
 1. Call `$process->initialize($count)` to set the total order count
 2. Iterate over orders, calling `$process->handle()`, `$process->skip()`, or `$process->addError()` for each
 3. Call `$process->save()` after processing each order to persist progress
-4. Call `$process->finish($result)` when done
+4. Call `$process->finish($result)` and `$process->save()` when done
 
 ### Process
 
-```php
-namespace SalesRender\Plugin\Components\Batch\Process;
-
-class Process extends Model implements JsonSerializable
-{
-    const STATE_SCHEDULED = 'scheduled';
-    const STATE_PROCESSING = 'processing';
-    const STATE_POST_PROCESSING = 'post_processing';
-    const STATE_ENDED = 'ended';
-
-    public function initialize(?int $init): void;
-    public function handle(): void;
-    public function skip(): void;
-    public function addError(Error $error): void;
-    public function setState(string $state): void;
-    public function finish($value): void;       // bool|int|string
-    public function terminate(Error $error): void;
-    public function save(): void;
-
-    public function getHandledCount(): int;
-    public function getSkippedCount(): int;
-    public function getFailedCount(): int;
-    public function getState(): string;
-    public function getResult();
-}
-```
+`SalesRender\Plugin\Components\Batch\Process\Process` tracks a single run. Read progress with `getHandledCount()`,
+`getSkippedCount()` and `getFailedCount()`. `getState()` returns the current state and `getResult()` returns
+`int|string|bool|null`. Call `save()` after `finish()` or `terminate()` to persist the final state.
 
 ### Batch
 
-```php
-namespace SalesRender\Plugin\Components\Batch;
+`SalesRender\Plugin\Components\Batch\Batch` exposes the following methods.
 
-class Batch extends Model
-{
-    public function getApiClient(): ApiClient;
-    public function getFsp(): FSP;
-    public function getOptions(int $number): Dot;  // Returns batch step options as Dot notation object
-}
-```
+| Method | Return type |
+|---|---|
+| `getApiClient()` | `ApiClient` |
+| `getFsp()` | `ApiFilterSortPaginate` |
+| `getOptions(int $number)` | `?FormData`, or `null` if the step has no saved options |
 
 ### BatchContainer
 
-```php
-namespace SalesRender\Plugin\Components\Batch;
-
-final class BatchContainer
-{
-    public static function config(callable $forms, BatchHandlerInterface $handler): void;
-    public static function getForm(int $number, array $context = []): ?Form;
-    public static function getHandler(): BatchHandlerInterface;
-}
-```
+Call `BatchContainer::config(callable $forms, BatchHandlerInterface $handler)` in `bootstrap.php`.
+`BatchContainer::getForm(int $number, array $context = [])` returns a `Form` or `null`.
+`BatchContainer::getHandler()` returns the configured handler.
 
 ### PluginPurpose
 
-```php
-namespace SalesRender\Plugin\Components\Purpose;
-
-class PluginPurpose implements JsonSerializable
-{
-    public function __construct(PluginClass $class, PluginEntity $entity);
-}
-```
+Pass a `MacrosPluginClass` and a `PluginEntity` to the `PluginPurpose` constructor.
 
 **MacrosPluginClass** values:
 - `MacrosPluginClass::CLASS_EXPORTER` -- plugin exports order data
@@ -664,6 +638,9 @@ class PluginPurpose implements JsonSerializable
 
 ```php
 namespace SalesRender\Plugin\Core\Actions;
+
+use Slim\Http\Response;
+use Slim\Http\ServerRequest;
 
 interface ActionInterface
 {
@@ -725,6 +702,7 @@ class ExampleHandler implements BatchHandlerInterface
     public function __invoke(Process $process, Batch $batch)
     {
         Settings::guardIntegrity();
+        $fields = Settings::find()->getData()->get('group_1.fields');
 
         // Read batch step options
         $delay = $batch->getOptions(1)->get('response_options.delay');
@@ -761,8 +739,8 @@ class ExampleHandler implements BatchHandlerInterface
 
 | Package | Version | Purpose |
 |---|---|---|
-| [`salesrender/plugin-core`](https://github.com/SalesRender/plugin-core) | ^0.4.1 | Base plugin framework (Slim 4 + Symfony Console) |
-| [`salesrender/plugin-component-purpose`](https://github.com/SalesRender/plugin-component-purpose) | ^2.0 | Plugin purpose/class/entity definitions |
+| [`salesrender/plugin-core`](https://github.com/SalesRender/plugin-core) | ^1.0 | Base plugin framework (Slim 4 + Symfony Console) |
+| [`salesrender/plugin-component-purpose`](https://github.com/SalesRender/plugin-component-purpose) | ^3.0 | Plugin purpose/class/entity definitions |
 
 All transitive dependencies (Slim, Symfony Console, Medoo, batch components, etc.) come from `plugin-core`.
 
